@@ -1,19 +1,14 @@
 /**
  * Wrave High-Speed CDP Automation Engine
- * Connects directly to Chromium / Brave remote debugging protocol (CDP).
+ * Speaks Chrome DevTools Protocol through a pluggable transport: either Brave's
+ * --remote-debugging-port, or the Wrave extension's chrome.debugger tunnel.
  */
-import WebSocket from 'ws';
 import { CdpOptions, SecurityMode, TabInfo, TabState, ScreenshotResult } from './types.js';
+import { CdpChannel, CdpTransport } from './transport.js';
 type LoadPhase = 'loading' | 'interactive' | 'complete';
 interface CdpSession {
     tabId: string;
-    ws: WebSocket;
-    messageId: number;
-    callbacks: Map<number, {
-        resolve: (val: any) => void;
-        reject: (err: any) => void;
-        timer: NodeJS.Timeout;
-    }>;
+    channel: CdpChannel;
     consoleLogs: Array<{
         type: string;
         args: any[];
@@ -29,6 +24,7 @@ export interface SnapshotOptions {
     maxElements?: number;
     viewportOnly?: boolean;
     dismissDialogs?: boolean;
+    filter?: string;
 }
 export interface IdleOptions {
     /** Max time to wait for an in-flight navigation to reach DOMContentLoaded. */
@@ -46,20 +42,18 @@ export declare class WraveCdpEngine {
     cdpHost: string;
     cdpPort: number;
     securityMode: SecurityMode;
-    alwaysAllowedDomains: Set<string>;
+    /** Block password-field interaction even in full_access mode (extension "password gate" setting). */
+    gatePasswords: boolean;
+    /** Tab used when a tool call omits tab_id: the last tab opened or explicitly targeted. */
+    defaultTabId: string | null;
+    readonly transport: CdpTransport;
     private sessions;
     private pendingSessions;
-    private _cdpAvailableCache;
-    private _cdpCacheTime;
-    constructor(options?: CdpOptions);
+    constructor(options?: CdpOptions, transport?: CdpTransport);
     get cdpBaseUrl(): string;
-    /**
-     * Positive results are cached for 10s, negative ones for only 1s so a freshly
-     * launched browser is picked up almost immediately.
-     */
+    /** Whether this engine's transport can currently reach the browser. */
     isCdpAvailable(): Promise<boolean>;
     invalidateAvailability(): void;
-    getVersionInfo(): Promise<any>;
     listTabs(): Promise<TabInfo[]>;
     openTab(url?: string, activate?: boolean, wait?: boolean): Promise<{
         id: string;
@@ -132,6 +126,8 @@ export declare class WraveCdpEngine {
         y: number;
     }, snapOpts?: SnapshotOptions): Promise<any>;
     getSnapshot(tabId: string, opts?: SnapshotOptions): Promise<any>;
+    /** Finds elements by visible text / label anywhere on the page and gives them @refs (without invalidating snapshot refs). */
+    find(tabId: string, query: string, limit?: number): Promise<any>;
     getText(tabId: string, selector?: string, maxChars?: number): Promise<any>;
     selectOption(tabId: string, selector: string, value: string): Promise<any>;
     /** Fill many fields in one call. Text inputs are replaced, selects matched by value/label, checkboxes set to the given boolean. */

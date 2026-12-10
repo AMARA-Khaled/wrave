@@ -82,6 +82,17 @@
         <div class="settings-group">
           <div class="setting-row toggle-row">
             <div class="setting-info">
+              <label for="useDebugger">Fast mode (debugger)</label>
+              <p>Drive tabs through Brave's debugger API: instant typing, real clicks, smart waiting and every Wrave tool, with no special launch flag. Brave shows a "started debugging this browser" bar while a tab is controlled; Wrave detaches from a tab after it has been idle for 5 minutes.</p>
+            </div>
+            <label class="switch">
+              <input type="checkbox" id="useDebugger" checked>
+              <span class="slider"></span>
+            </label>
+          </div>
+
+          <div class="setting-row toggle-row">
+            <div class="setting-info">
               <label for="gatePasswords">Password & Sensitive Form Gate</label>
               <p>Prevent automated typing into password and payment fields.</p>
             </div>

@@ -1,32 +1,67 @@
 // Wrave Extension Background Service Worker
-// Provides WebSocket bridge between Brave Browser and Wrave MCP Companion
+// Provides WebSocket bridge between Brave Browser and Wrave MCP Companion.
+// In Fast mode it also tunnels Chrome DevTools Protocol through chrome.debugger, so the
+// companion gets full CDP power without launching Brave with --remote-debugging-port.
+
+const EXTENSION_VERSION = chrome.runtime.getManifest().version;
+const SETTING_DEFAULTS = {
+  mcpPort: 8282,
+  cdpPort: 9222,
+  allowJsExec: true,
+  allowCookies: true,
+  gatePasswords: true,
+  useDebugger: true,
+  idleDetachMinutes: 5
+};
 
 let bridgeSocket = null;
 let reconnectTimer = null;
+let reconnectDelay = 1000;
 let isConnecting = false;
+let keepAliveTimer = null;
+let cachedSettings = null;
 
 async function getSettings() {
-  return await chrome.storage.local.get({
-    mcpPort: 8282,
-    cdpPort: 9222,
-    allowJsExec: true,
-    allowCookies: true,
-    gatePasswords: true
+  if (!cachedSettings) cachedSettings = await chrome.storage.local.get(SETTING_DEFAULTS);
+  return cachedSettings;
+}
+
+// 1. Initialize settings on install: only fill in keys that are missing, never overwrite the user's choices.
+chrome.runtime.onInstalled.addListener(async () => {
+  const stored = await chrome.storage.local.get(null);
+  const missing = {};
+  for (const [k, v] of Object.entries(SETTING_DEFAULTS)) if (!(k in stored)) missing[k] = v;
+  if (Object.keys(missing).length) await chrome.storage.local.set(missing);
+  cachedSettings = null;
+  initBridge();
+});
+
+function sendToCompanion(obj) {
+  if (bridgeSocket && bridgeSocket.readyState === WebSocket.OPEN) {
+    try { bridgeSocket.send(JSON.stringify(obj)); } catch {}
+  }
+}
+
+async function announce(type) {
+  const s = await getSettings();
+  sendToCompanion({
+    type,
+    client: 'brave-extension',
+    version: EXTENSION_VERSION,
+    capabilities: s.useDebugger && chrome.debugger ? ['cdp'] : [],
+    settings: { allowJsExec: s.allowJsExec, allowCookies: s.allowCookies, gatePasswords: s.gatePasswords }
   });
 }
 
-// 1. Initialize settings on install
-chrome.runtime.onInstalled.addListener(async () => {
-  console.log('[Wrave] Extension installed successfully.');
-  const defaults = {
-    mcpPort: 8282,
-    cdpPort: 9222,
-    allowJsExec: true,
-    allowCookies: true,
-    gatePasswords: true
-  };
-  await chrome.storage.local.set(defaults);
-  initBridge();
+chrome.storage.onChanged.addListener(async (changes, area) => {
+  if (area !== 'local') return;
+  cachedSettings = null;
+  if (changes.useDebugger && changes.useDebugger.newValue === false) await detachAll();
+  if (changes.mcpPort && bridgeSocket) {
+    try { bridgeSocket.close(); } catch {}
+    return;
+  }
+  announce('settings');
 });
 
 // 2. Connect to Local MCP Companion via WebSocket Bridge
@@ -43,17 +78,17 @@ async function initBridge() {
     mcpPort = settings.mcpPort || 8282;
 
     // First verify daemon is online via quiet fetch to avoid net::ERR_CONNECTION_REFUSED console spam
-    const probe = await fetch(`http://127.0.0.1:${mcpPort}/mcp`, {
+    const probe = await fetch(`http://127.0.0.1:${mcpPort}/health`, {
       method: 'GET',
       signal: AbortSignal.timeout(1200)
     });
-    if (!probe.ok && probe.status !== 200 && probe.status !== 404 && probe.status !== 405) {
+    if (!probe.ok && probe.status !== 404 && probe.status !== 405) {
       isConnecting = false;
       scheduleReconnect();
       return;
     }
   } catch {
-    // Daemon is currently offline (normal when not running HTTP server)
+    // Daemon is currently offline (normal when no AI client is running)
     isConnecting = false;
     scheduleReconnect();
     return;
@@ -67,18 +102,12 @@ async function initBridge() {
 
     ws.onopen = () => {
       isConnecting = false;
+      reconnectDelay = 1000;
       console.log('[Wrave Bridge] Connected to MCP Companion on port', mcpPort);
-      try {
-        if (ws.readyState === WebSocket.OPEN) {
-          ws.send(JSON.stringify({
-            type: 'register',
-            client: 'brave-extension',
-            version: '1.3.0'
-          }));
-        }
-      } catch (sendErr) {
-        console.warn('[Wrave Bridge] Failed to send register message:', sendErr);
-      }
+      announce('register');
+      // Regular traffic keeps the MV3 service worker alive while connected.
+      clearInterval(keepAliveTimer);
+      keepAliveTimer = setInterval(() => sendToCompanion({ type: 'ping' }), 20000);
     };
 
     ws.onmessage = async (event) => {
@@ -90,39 +119,43 @@ async function initBridge() {
       }
     };
 
-    ws.onclose = () => {
-      if (bridgeSocket === ws) bridgeSocket = null;
+    const onGone = () => {
+      if (bridgeSocket === ws) {
+        bridgeSocket = null;
+        clearInterval(keepAliveTimer);
+        detachAll();
+      }
       isConnecting = false;
       scheduleReconnect();
     };
-
-    ws.onerror = () => {
-      if (bridgeSocket === ws) bridgeSocket = null;
-      isConnecting = false;
-      scheduleReconnect();
-    };
+    ws.onclose = onGone;
+    ws.onerror = onGone;
   } catch (err) {
     isConnecting = false;
     scheduleReconnect();
   }
 }
 
+// Fast backoff (1s, 2s, 4s, capped at 5s): stdio companions start per AI session, so reconnect quickly.
 function scheduleReconnect() {
   if (reconnectTimer) return;
+  const delay = reconnectDelay;
+  reconnectDelay = Math.min(reconnectDelay * 2, 5000);
   reconnectTimer = setTimeout(() => {
     reconnectTimer = null;
     initBridge();
-  }, 10000);
+  }, delay);
 }
 
 // Keep connection alive
 initBridge();
 
 try {
-  chrome.alarms.create('bridgeKeepAlive', { periodInMinutes: 0.2 });
+  chrome.alarms.create('bridgeKeepAlive', { periodInMinutes: 0.5 });
   chrome.alarms.onAlarm.addListener((alarm) => {
     if (alarm.name === 'bridgeKeepAlive') {
       initBridge();
+      detachIdleTabs();
     }
   });
 } catch {}
@@ -140,21 +173,148 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       clearTimeout(reconnectTimer);
       reconnectTimer = null;
     }
+    reconnectDelay = 1000;
     initBridge().then(() => sendResponse({ status: 'initiated' }));
     return true;
   }
 });
 
+// --- Fast mode: CDP over chrome.debugger -----------------------------------------------
+
+const attachedTabs = new Map(); // tabId -> last used timestamp
+
+/** Events the companion's engine uses, trimmed to the fields it reads (keeps socket traffic small). */
+function slimEvent(method, params) {
+  switch (method) {
+    case 'Page.frameStartedLoading':
+    case 'Page.frameStoppedLoading':
+      return { frameId: params.frameId };
+    case 'Page.domContentEventFired':
+      return {};
+    case 'Page.frameNavigated':
+      return { frame: { id: params.frame.id, parentId: params.frame.parentId } };
+    case 'Network.requestWillBeSent':
+      return { requestId: params.requestId, type: params.type };
+    case 'Network.loadingFinished':
+    case 'Network.loadingFailed':
+      return { requestId: params.requestId };
+    case 'Runtime.consoleAPICalled':
+      return {
+        type: params.type,
+        args: (params.args || []).slice(0, 10).map(a => ({ value: typeof a.value === 'string' ? a.value.slice(0, 500) : a.value, description: a.description ? String(a.description).slice(0, 500) : undefined }))
+      };
+    case 'Runtime.exceptionThrown':
+      return { exceptionDetails: { text: params.exceptionDetails?.text, exception: { description: String(params.exceptionDetails?.exception?.description || '').slice(0, 1000) } } };
+    default:
+      return null;
+  }
+}
+
+if (chrome.debugger) {
+  chrome.debugger.onEvent.addListener((source, method, params) => {
+    if (!source.tabId || !attachedTabs.has(source.tabId)) return;
+    const slim = slimEvent(method, params || {});
+    if (slim) sendToCompanion({ type: 'cdp_event', tabId: source.tabId, method, params: slim });
+  });
+  chrome.debugger.onDetach.addListener((source, reason) => {
+    if (!source.tabId) return;
+    attachedTabs.delete(source.tabId);
+    sendToCompanion({ type: 'cdp_detach', tabId: source.tabId, reason });
+  });
+}
+
+chrome.tabs.onRemoved.addListener((tabId) => {
+  if (attachedTabs.delete(tabId)) sendToCompanion({ type: 'cdp_detach', tabId, reason: 'tab_closed' });
+});
+
+async function ensureAttached(tabId) {
+  if (attachedTabs.has(tabId)) {
+    attachedTabs.set(tabId, Date.now());
+    return;
+  }
+  const settings = await getSettings();
+  if (!settings.useDebugger) throw new Error('Fast mode is disabled in Wrave extension options.');
+  try {
+    await chrome.debugger.attach({ tabId }, '1.3');
+  } catch (err) {
+    const msg = String(err && err.message || err);
+    // Already attached by us (e.g. service worker restarted and lost its map): reuse it.
+    if (!/already attached/i.test(msg)) throw new Error(`Cannot control this tab: ${msg}`);
+  }
+  attachedTabs.set(tabId, Date.now());
+}
+
+async function detachTab(tabId) {
+  if (!attachedTabs.has(tabId)) return;
+  attachedTabs.delete(tabId);
+  try { await chrome.debugger.detach({ tabId }); } catch {}
+  sendToCompanion({ type: 'cdp_detach', tabId, reason: 'detached' });
+}
+
+async function detachAll() {
+  for (const tabId of [...attachedTabs.keys()]) await detachTab(tabId);
+}
+
+/** Drop the debugger (and Brave's "is debugging this browser" bar) from tabs Wrave has not used for a while. */
+async function detachIdleTabs() {
+  const { idleDetachMinutes } = await getSettings();
+  const cutoff = Date.now() - (Number(idleDetachMinutes) || 5) * 60000;
+  for (const [tabId, last] of [...attachedTabs.entries()]) {
+    if (last < cutoff) await detachTab(tabId);
+  }
+}
+
+/** Handles cdp_* commands. Returns true if the method was one of them. */
+async function handleCdpCommand(method, params, reply) {
+  switch (method) {
+    case 'cdp_attach': {
+      await ensureAttached(Number(params.tabId));
+      reply({ attached: true });
+      return true;
+    }
+    case 'cdp_send': {
+      const tabId = Number(params.tabId);
+      await ensureAttached(tabId);
+      const result = await chrome.debugger.sendCommand({ tabId }, params.method, params.params || {});
+      reply(result || {});
+      return true;
+    }
+    case 'cdp_detach': {
+      await detachTab(Number(params.tabId));
+      reply({ detached: true });
+      return true;
+    }
+    case 'tab_create_raw': {
+      const tab = await chrome.tabs.create({ url: params.url || 'about:blank', active: params.active !== false });
+      reply({ tabId: tab.id, url: tab.pendingUrl || tab.url, title: tab.title });
+      return true;
+    }
+  }
+  return false;
+}
+
 // 3. Dispatch and execute commands from MCP Companion
 async function handleCompanionCommand(cmd) {
   const { id, method, params } = cmd;
-  const settings = await getSettings();
+  if (id === undefined || id === null) return; // ping / notifications
 
   const reply = (result, error = null) => {
     if (bridgeSocket && bridgeSocket.readyState === WebSocket.OPEN) {
       bridgeSocket.send(JSON.stringify({ id, result, error }));
     }
   };
+
+  // Hot path: CDP tunnel commands skip the settings read below.
+  if (method && (method.startsWith('cdp_') || method === 'tab_create_raw')) {
+    try {
+      await handleCdpCommand(method, params || {}, reply);
+    } catch (err) {
+      reply(null, (err && err.message) || 'CDP error');
+    }
+    return;
+  }
+
+  const settings = await getSettings();
 
   try {
     switch (method) {
@@ -347,8 +507,9 @@ async function handleCompanionCommand(cmd) {
               if (clear) el.innerText = '';
               document.execCommand('insertText', false, text);
             } else {
-              if (clear) el.value = '';
-              el.value += text;
+              const proto = el.tagName === 'TEXTAREA' ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
+              const setter = Object.getOwnPropertyDescriptor(proto, 'value').set;
+              setter.call(el, (clear ? '' : el.value) + text);
               el.dispatchEvent(new Event('input', { bubbles: true }));
               el.dispatchEvent(new Event('change', { bubbles: true }));
             }
@@ -392,8 +553,9 @@ async function handleCompanionCommand(cmd) {
               if (clear) el.innerText = '';
               document.execCommand('insertText', false, text);
             } else {
-              if (clear) el.value = '';
-              el.value += text;
+              const proto = el.tagName === 'TEXTAREA' ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
+              const setter = Object.getOwnPropertyDescriptor(proto, 'value').set;
+              setter.call(el, (clear ? '' : el.value) + text);
               el.dispatchEvent(new Event('input', { bubbles: true }));
               el.dispatchEvent(new Event('change', { bubbles: true }));
             }

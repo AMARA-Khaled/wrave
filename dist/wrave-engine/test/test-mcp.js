@@ -5,7 +5,11 @@ import assert from 'node:assert';
 import http from 'node:http';
 import { WraveMcpServer } from '../mcp-server.js';
 import { normalizeUrl } from '../cdp-engine.js';
-import { formatSnapshot } from '../tool-definitions.js';
+import { formatSnapshot, formatFind } from '../tool-definitions.js';
+import { extractParams, substitute } from '../flows.js';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 async function runTestSuite() {
     console.log('🧪 Starting Wrave MCP Automated Test Suite...\n');
     const testPort = 8299;
@@ -15,6 +19,7 @@ async function runTestSuite() {
         host: '127.0.0.1',
         authToken: testToken,
         requireAuth: true,
+        flowsFile: path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'wrave-test-flows-')), 'flows.json'),
         cdpOptions: {
             host: '127.0.0.1',
             port: 9222,
@@ -105,7 +110,7 @@ async function runTestSuite() {
             body: JSON.stringify({ jsonrpc: '2.0', id: 12, method: 'tools/call', params: { name: 'wrave_batch', arguments: { steps: [{ tool: 'wrave_batch' }, { tool: 'wrave_list_tabs' }] } } }),
         }).then((r) => r.json()));
         assert.strictEqual(batchRes.result.isError, true);
-        assert(batchRes.result.content[0].text.includes('Nested batches are not allowed'));
+        assert(batchRes.result.content[0].text.includes('wrave_batch cannot run inside a batch'), batchRes.result.content[0].text);
         assert(batchRes.result.content[0].text.includes('1 remaining step(s) skipped'));
         console.log('[PASS] wrave_batch stops on first error and reports skipped steps');
         // 4c. Pure helpers
@@ -125,6 +130,50 @@ async function runTestSuite() {
         assert(snapText.includes('@2 link "Next" -> /next'), snapText);
         assert(snapText.includes('2 of 3 elements shown'), snapText);
         console.log('[PASS] normalizeUrl and compact snapshot formatting verified');
+        const findText = formatFind({
+            query: 'project updates', title: 'Inbox', total: 2,
+            matches: [{ ref: '@81', tag: 'div', role: 'button', text: 'Project Updates · 2h', matched: 'Project Updates' }],
+        });
+        assert(findText.includes('Find "project updates" on Inbox: 2 matches'), findText);
+        assert(findText.includes('@81 button "Project Updates · 2h" matched="Project Updates"'), findText);
+        assert(findText.includes('(1 more;'), findText);
+        console.log('[PASS] wrave_find result formatting verified');
+        // 4d. Saved flows: placeholders, typed substitution, save/run/list/delete via MCP
+        assert.deepStrictEqual(extractParams([{ args: { text: '{{message}} to {{ who }}', on: '{{flag}}' } }]), ['message', 'who', 'flag']);
+        assert.deepStrictEqual(substitute({ a: '{{flag}}', b: 'hi {{name}}!' }, { flag: true, name: 'Bo' }), { a: true, b: 'hi Bo!' });
+        const call = async (name, args) => (await server.handleRpcMessage({
+            jsonrpc: '2.0', id: 99, method: 'tools/call', params: { name, arguments: args },
+        })).result;
+        const saved = await call('wrave_save_flow', {
+            name: 'Send DM',
+            description: 'Send a DM',
+            steps: [
+                { tool: 'navigate', args: { url: 'instagram.com/direct/inbox', tab_id: '123' } },
+                { tool: 'find', args: { query: '{{chat}}' } },
+                { tool: 'type_and_submit', args: { selector: 'text:Message', text: '{{message}}' }, optional: true },
+            ],
+        });
+        assert.strictEqual(saved.isError, false, saved.content[0].text);
+        const stored = server.flows.get('send dm');
+        assert.deepStrictEqual(stored.params, ['chat', 'message']);
+        assert.strictEqual(stored.steps[0].args.tab_id, undefined, 'tab_id must be stripped from saved flows');
+        assert.strictEqual(stored.steps[2].optional, true);
+        const listed = await call('wrave_list_flows', {});
+        assert(listed.content[0].text.includes('Send DM (params: chat, message)'), listed.content[0].text);
+        const toolsAfter = server.getToolsDefinition().find((t) => t.name === 'wrave_run_flow');
+        assert(toolsAfter.description.includes('"Send DM" (chat, message)'), toolsAfter.description);
+        const missing = await call('wrave_run_flow', { name: 'send dm', params: { chat: 'x' } });
+        assert.strictEqual(missing.isError, true);
+        assert(missing.content[0].text.includes('needs params: message'), missing.content[0].text);
+        const unknown = await call('wrave_run_flow', { name: 'nope' });
+        assert(unknown.content[0].text.includes('Saved flows: Send DM'), unknown.content[0].text);
+        // save_as refuses to save a failing batch
+        const failedSave = await call('wrave_batch', { steps: [{ tool: 'wrave_batch' }], save_as: 'broken' });
+        assert(failedSave.content[0].text.includes('Not saved as flow "broken"'), failedSave.content[0].text);
+        assert.strictEqual(server.flows.get('broken'), undefined);
+        const del = await call('wrave_delete_flow', { name: 'Send DM' });
+        assert(del.content[0].text.includes('deleted'));
+        console.log('[PASS] saved flows: params, typed substitution, tab_id stripping, save/list/run/delete, save_as guard');
         // 5. Test SSE stream handshake and bidirectional message routing
         const controller = new AbortController();
         const sseResponse = await fetch(`http://127.0.0.1:${testPort}/mcp/sse?token=${testToken}`, {

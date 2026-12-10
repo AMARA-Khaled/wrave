@@ -8,6 +8,7 @@ document.addEventListener('DOMContentLoaded', async () => {
   const gatePasswordsInput = document.getElementById('gatePasswords');
   const allowJsExecInput = document.getElementById('allowJsExec');
   const allowCookiesInput = document.getElementById('allowCookies');
+  const useDebuggerInput = document.getElementById('useDebugger');
   const saveGeneralBtn = document.getElementById('saveGeneralBtn');
   const saveSecurityBtn = document.getElementById('saveSecurityBtn');
   const saveMsg = document.getElementById('saveMsg');
@@ -38,7 +39,8 @@ document.addEventListener('DOMContentLoaded', async () => {
     bearerToken: '',
     gatePasswords: true,
     allowJsExec: true,
-    allowCookies: true
+    allowCookies: true,
+    useDebugger: true
   };
 
   const stored = await chrome.storage.local.get(defaults);
@@ -48,6 +50,7 @@ document.addEventListener('DOMContentLoaded', async () => {
   gatePasswordsInput.checked = stored.gatePasswords;
   allowJsExecInput.checked = stored.allowJsExec;
   allowCookiesInput.checked = stored.allowCookies;
+  useDebuggerInput.checked = stored.useDebugger;
 
   const antigravityStdioConfig = document.getElementById('antigravityStdioConfig');
   const mcpSseConfig = document.getElementById('mcpSseConfig');
@@ -84,7 +87,8 @@ document.addEventListener('DOMContentLoaded', async () => {
     await chrome.storage.local.set({
       gatePasswords: gatePasswordsInput.checked,
       allowJsExec: allowJsExecInput.checked,
-      allowCookies: allowCookiesInput.checked
+      allowCookies: allowCookiesInput.checked,
+      useDebugger: useDebuggerInput.checked
     });
     alert('Security policy saved successfully.');
   });

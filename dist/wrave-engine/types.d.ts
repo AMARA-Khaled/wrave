@@ -13,6 +13,8 @@ export interface McpServerOptions {
     authToken?: string;
     requireAuth?: boolean;
     cdpOptions?: CdpOptions;
+    /** Where saved flows are stored (default: %LOCALAPPDATA%/Wrave/flows.json or ~/.wrave/flows.json). */
+    flowsFile?: string;
 }
 export interface McpToolProperty {
     type: string;

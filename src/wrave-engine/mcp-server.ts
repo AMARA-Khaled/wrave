@@ -13,7 +13,9 @@ import path from 'node:path';
 import { URL } from 'node:url';
 import WebSocket, { WebSocketServer } from 'ws';
 import { WraveCdpEngine, normalizeUrl } from './cdp-engine.js';
-import { getToolsDefinition, formatSnapshot, SERVER_INSTRUCTIONS } from './tool-definitions.js';
+import { ExtensionCdpTransport } from './transport.js';
+import { FlowStore, substitute, extractParams } from './flows.js';
+import { getToolsDefinition, formatSnapshot, formatFind, SERVER_INSTRUCTIONS } from './tool-definitions.js';
 import {
   McpServerOptions,
   McpToolDefinition,
@@ -34,19 +36,39 @@ function compact(value: any): string {
   }
 }
 
+/** Settings the extension reports on connect (and whenever they change). */
+interface ExtensionInfo {
+  version: string;
+  /** chrome.debugger tunnel available and enabled ("Fast mode" in the options page). */
+  cdp: boolean;
+  allowJsExec: boolean;
+  allowCookies: boolean;
+  gatePasswords: boolean;
+}
+
+const DEFAULT_EXTENSION_INFO: ExtensionInfo = { version: 'unknown', cdp: false, allowJsExec: true, allowCookies: true, gatePasswords: true };
+
+/** Lets batch/flow steps use short names: "click" -> "wrave_click". */
+const toolName = (t: string) => (t && !t.startsWith('wrave_') ? `wrave_${t}` : t);
+
 export class WraveMcpServer {
   public port: number;
   public host: string;
   public authToken: string;
   public requireAuth: boolean;
+  /** Direct CDP over --remote-debugging-port. */
   public cdpEngine: WraveCdpEngine;
+  /** CDP tunnelled through the extension's chrome.debugger (no launch flag needed). */
+  public extEngine: WraveCdpEngine;
+  public flows: FlowStore;
+  private extTransport: ExtensionCdpTransport;
   private sseSessions: Map<string, http.ServerResponse>;
   private server: http.Server | null = null;
   private wss: WebSocketServer | null = null;
   public extensionSocket: WebSocket | null = null;
+  public extensionInfo: ExtensionInfo = { ...DEFAULT_EXTENSION_INFO };
   private pendingBridgeRequests: Map<number, { resolve: (val: any) => void; reject: (err: any) => void }>;
   private bridgeMessageId: number = 1;
-  private lastCdpTabId: string | null = null;
   private lastBridgeTabId: string | number | null = null;
 
   constructor(options: McpServerOptions = {}) {
@@ -55,16 +77,28 @@ export class WraveMcpServer {
     this.authToken = options.authToken || crypto.randomBytes(16).toString('hex');
     this.requireAuth = options.requireAuth ?? false;
     this.cdpEngine = new WraveCdpEngine(options.cdpOptions || {});
+    this.extTransport = new ExtensionCdpTransport({
+      send: (method, params, timeoutMs) => this.sendBridgeCommand(method, params, timeoutMs),
+      supportsCdp: () => this.isExtensionConnected() && this.extensionInfo.cdp,
+    });
+    this.extEngine = new WraveCdpEngine(options.cdpOptions || {}, this.extTransport);
+    this.flows = new FlowStore(options.flowsFile);
     this.sseSessions = new Map<string, http.ServerResponse>();
     this.pendingBridgeRequests = new Map<number, { resolve: (val: any) => void; reject: (err: any) => void }>();
   }
 
   getToolsDefinition(): McpToolDefinition[] {
-    return getToolsDefinition();
+    let flows: { name: string; params: string[]; description?: string }[] = [];
+    try { flows = this.flows.list(); } catch {}
+    return getToolsDefinition(flows);
+  }
+
+  isExtensionConnected(): boolean {
+    return !!(this.extensionSocket && this.extensionSocket.readyState === WebSocket.OPEN);
   }
 
   async sendBridgeCommand(method: string, params: Record<string, any> = {}, timeoutMs = 15000): Promise<any> {
-    if (!this.extensionSocket || this.extensionSocket.readyState !== WebSocket.OPEN) {
+    if (!this.isExtensionConnected()) {
       throw new Error('Extension bridge is not connected.');
     }
     const id = this.bridgeMessageId++;
@@ -83,41 +117,119 @@ export class WraveMcpServer {
     });
   }
 
+  /** Wires a freshly upgraded /extension WebSocket: replies, CDP events, settings updates. */
+  private attachExtensionSocket(ws: WebSocket): void {
+    if (this.extensionSocket && this.extensionSocket !== ws) {
+      try { this.extensionSocket.close(); } catch {}
+    }
+    this.extensionSocket = ws;
+    this.extensionInfo = { ...DEFAULT_EXTENSION_INFO };
+    this.extTransport.detachAll();
+    ws.on('message', (data: any) => {
+      let parsed: any;
+      try { parsed = JSON.parse(data.toString()); } catch { return; }
+      if (parsed.id !== undefined && this.pendingBridgeRequests.has(parsed.id)) {
+        const { resolve, reject } = this.pendingBridgeRequests.get(parsed.id)!;
+        this.pendingBridgeRequests.delete(parsed.id);
+        if (parsed.error) reject(new Error(parsed.error));
+        else resolve(parsed.result);
+        return;
+      }
+      switch (parsed.type) {
+        case 'cdp_event':
+          this.extTransport.dispatchEvent(parsed.tabId, parsed.method, parsed.params);
+          break;
+        case 'cdp_detach':
+          this.extTransport.dispatchDetach(parsed.tabId);
+          break;
+        case 'register':
+        case 'settings': {
+          const caps: string[] = Array.isArray(parsed.capabilities) ? parsed.capabilities : this.extensionInfo.cdp ? ['cdp'] : [];
+          const s = parsed.settings || {};
+          this.extensionInfo = {
+            version: parsed.version || this.extensionInfo.version,
+            cdp: caps.includes('cdp'),
+            allowJsExec: s.allowJsExec ?? this.extensionInfo.allowJsExec,
+            allowCookies: s.allowCookies ?? this.extensionInfo.allowCookies,
+            gatePasswords: s.gatePasswords ?? this.extensionInfo.gatePasswords,
+          };
+          this.extEngine.gatePasswords = this.extensionInfo.gatePasswords;
+          if (!this.extensionInfo.cdp) this.extTransport.detachAll();
+          break;
+        }
+      }
+    });
+    ws.on('close', () => {
+      if (this.extensionSocket === ws) {
+        this.extensionSocket = null;
+        this.extTransport.detachAll();
+      }
+    });
+  }
+
   /**
    * Resolve the tab a tool call targets. An explicit tab_id becomes the new default;
-   * otherwise the last used tab is reused, falling back to the most recent page tab.
+   * otherwise the last used tab is reused, falling back to the active / most recent page tab.
    */
-  private async resolveCdpTab(args: Record<string, any>): Promise<string> {
+  private async resolveTab(e: WraveCdpEngine, args: Record<string, any>): Promise<string> {
     if (args.tab_id !== undefined && args.tab_id !== null && args.tab_id !== '') {
-      this.lastCdpTabId = String(args.tab_id);
-      return this.lastCdpTabId;
+      e.defaultTabId = String(args.tab_id);
+      return e.defaultTabId;
     }
-    if (this.lastCdpTabId && this.cdpEngine.hasLiveSession(this.lastCdpTabId)) return this.lastCdpTabId;
-    const tabs = await this.cdpEngine.listTabs();
-    if (this.lastCdpTabId && tabs.some((t) => t.id === this.lastCdpTabId)) return this.lastCdpTabId;
+    if (e.defaultTabId && e.hasLiveSession(e.defaultTabId)) return e.defaultTabId;
+    const tabs = await e.listTabs();
+    if (e.defaultTabId && tabs.some((t) => String(t.id) === e.defaultTabId)) return e.defaultTabId;
     const page = tabs.find((t) => /^https?:|^file:/.test(t.url)) || tabs[0];
     if (!page) throw new Error('No open tabs. Use wrave_open_tab first.');
-    this.lastCdpTabId = String(page.id);
-    return this.lastCdpTabId;
+    e.defaultTabId = String(page.id);
+    return e.defaultTabId;
+  }
+
+  /** CDP port first (fastest, no infobar), then the extension's debugger tunnel. */
+  private async pickEngine(): Promise<WraveCdpEngine | null> {
+    if (await this.cdpEngine.isCdpAvailable()) return this.cdpEngine;
+    if (await this.extEngine.isCdpAvailable()) return this.extEngine;
+    return null;
   }
 
   async handleMcpToolCall(name: string, args: Record<string, any> = {}, _callerName = 'AI Harness'): Promise<any> {
-    if (name === 'wrave_batch') return this.runBatch(args);
+    name = toolName(name);
+    switch (name) {
+      case 'wrave_batch': return this.runBatch(args);
+      case 'wrave_run_flow': return this.runFlow(args);
+      case 'wrave_save_flow': {
+        const flow = this.flows.save(args.name, args.steps, args.description);
+        return { status: 'saved', name: flow.name, params: flow.params, steps: flow.steps.length, file: this.flows.file };
+      }
+      case 'wrave_list_flows': {
+        const flows = this.flows.list();
+        if (flows.length === 0) return 'No saved flows yet. Run a wrave_batch with save_as, or call wrave_save_flow.';
+        return flows.map((f) => `${f.name}${f.params.length ? ` (params: ${f.params.join(', ')})` : ''}: ${f.description || `${f.steps.length} steps`}${f.lastRunMs ? ` [last run ${f.lastRunMs}ms, ${f.runs} runs]` : ''}`).join('\n');
+      }
+      case 'wrave_get_flow': {
+        const flow = this.flows.get(args.name);
+        if (!flow) throw new Error(`No flow named "${args.name}".`);
+        return flow;
+      }
+      case 'wrave_delete_flow':
+        return { status: this.flows.delete(args.name) ? 'deleted' : 'not_found', name: args.name };
+    }
 
-    if (await this.cdpEngine.isCdpAvailable()) {
+    const engine = await this.pickEngine();
+    if (engine) {
       try {
-        return await this.callCdpTool(name, args);
+        return await this.callEngineTool(engine, name, args);
       } catch (err: any) {
-        if (/fetch failed|ECONNREFUSED|socket hang up/i.test(err.message || '')) this.cdpEngine.invalidateAvailability();
+        if (/fetch failed|ECONNREFUSED|socket hang up/i.test(err.message || '')) engine.invalidateAvailability();
         throw err;
       }
     }
 
-    if (this.extensionSocket && this.extensionSocket.readyState === WebSocket.OPEN) {
+    if (this.isExtensionConnected()) {
       return this.callBridgeTool(name, args);
     }
 
-    throw new Error('Brave is not connected. Either start Brave with --remote-debugging-port=9222 or open Brave with the Wrave Extension loaded.');
+    throw new Error('Brave is not connected. Open Brave with the Wrave extension loaded (enable "Fast mode" in its options for full tool access), or start Brave with --remote-debugging-port=9222.');
   }
 
   private snapshotOpts(args: Record<string, any>) {
@@ -125,42 +237,53 @@ export class WraveMcpServer {
       maxElements: args.max_elements,
       viewportOnly: args.viewport_only,
       dismissDialogs: args.dismiss_popups,
+      filter: args.filter,
     };
   }
 
   /** Appends a formatted snapshot to an action result when requested. */
-  private async withSnapshot(tabId: string, result: any, args: Record<string, any>, defaultOn: boolean): Promise<any> {
+  private async withSnapshot(e: WraveCdpEngine, tabId: string, result: any, args: Record<string, any>, defaultOn: boolean): Promise<any> {
     const want = args.snapshot ?? defaultOn;
     if (!want) return result;
-    const snap = await this.cdpEngine.getSnapshot(tabId, this.snapshotOpts(args));
+    const snap = await e.getSnapshot(tabId, this.snapshotOpts(args));
     return `${compact(result)}\n${formatSnapshot(snap)}`;
   }
 
-  private async callCdpTool(name: string, args: Record<string, any>): Promise<any> {
-    const e = this.cdpEngine;
+  private async callEngineTool(e: WraveCdpEngine, name: string, args: Record<string, any>): Promise<any> {
     const target = () => (args.x !== undefined && args.y !== undefined ? { x: args.x, y: args.y } : args.selector);
+
+    // Respect the extension's own security toggles when driving the browser through it.
+    if (e.transport.kind === 'extension') {
+      if (name === 'wrave_execute_script' && !this.extensionInfo.allowJsExec) {
+        throw new Error('JavaScript execution is disabled in Wrave extension security settings.');
+      }
+      if (name === 'wrave_get_cookies' && !this.extensionInfo.allowCookies) {
+        throw new Error('Cookie access is disabled in Wrave extension security settings.');
+      }
+    }
 
     switch (name) {
       case 'wrave_list_tabs': {
         const tabs = await e.listTabs();
-        return tabs.map((t) => ({ ...t, ...(t.id === this.lastCdpTabId ? { default: true } : {}) }));
+        return tabs.map((t) => ({ ...t, ...(String(t.id) === e.defaultTabId ? { default: true } : {}) }));
       }
       case 'wrave_open_tab': {
+        if (!args.url) throw new Error('url is required');
         const tab = await e.openTab(args.url, args.activate !== false);
-        this.lastCdpTabId = tab.id;
-        return this.withSnapshot(tab.id, { tab_id: tab.id, status: 'opened' }, args, true);
+        e.defaultTabId = tab.id;
+        return this.withSnapshot(e, tab.id, { tab_id: tab.id, status: 'opened' }, args, true);
       }
       case 'wrave_close_tab': {
         const res = await e.closeTab(String(args.tab_id));
-        if (this.lastCdpTabId === String(args.tab_id)) this.lastCdpTabId = null;
+        if (e.defaultTabId === String(args.tab_id)) e.defaultTabId = null;
         return res;
       }
       case 'wrave_focus_tab':
-        this.lastCdpTabId = String(args.tab_id);
-        return await e.focusTab(this.lastCdpTabId);
+        e.defaultTabId = String(args.tab_id);
+        return await e.focusTab(e.defaultTabId);
     }
 
-    const tabId = await this.resolveCdpTab(args);
+    const tabId = await this.resolveTab(e, args);
     switch (name) {
       case 'wrave_navigate': {
         let res;
@@ -169,7 +292,7 @@ export class WraveMcpServer {
         else if (args.action === 'reload') res = await e.reloadTab(tabId);
         else if (args.url) res = await e.navigate(tabId, args.url, args.timeout_ms || 15000);
         else throw new Error('Provide url or action (back | forward | reload).');
-        return this.withSnapshot(tabId, res, args, true);
+        return this.withSnapshot(e, tabId, res, args, true);
       }
       case 'wrave_reload_tab':
         return await e.reloadTab(tabId, args.ignore_cache);
@@ -177,6 +300,12 @@ export class WraveMcpServer {
         return await e.getTabState(tabId);
       case 'wrave_get_snapshot':
         return formatSnapshot(await e.getSnapshot(tabId, this.snapshotOpts(args)), !!args.include_boxes);
+      case 'wrave_find': {
+        if (args.wait_ms) {
+          try { await e.waitFor(tabId, { text: args.query, timeoutMs: Number(args.wait_ms) }); } catch {}
+        }
+        return formatFind(await e.find(tabId, args.query, args.limit), !!args.include_boxes);
+      }
       case 'wrave_get_text': {
         const r = await e.getText(tabId, args.selector, args.max_chars);
         return `Page: ${r.title}\nURL: ${r.url}\n\n${r.text}${r.truncated ? `\n\n[truncated at ${args.max_chars || 8000} chars; pass a larger max_chars or a selector]` : ''}`;
@@ -193,7 +322,7 @@ export class WraveMcpServer {
       case 'wrave_click': {
         const res = await e.click(tabId, target());
         res.wait = await e.waitForIdle(tabId);
-        return this.withSnapshot(tabId, res, args, false);
+        return this.withSnapshot(e, tabId, res, args, false);
       }
       case 'wrave_click_and_read':
         return formatSnapshot(await e.clickAndRead(tabId, target(), this.snapshotOpts(args)));
@@ -205,7 +334,7 @@ export class WraveMcpServer {
         return await e.typeText(tabId, args.selector, String(args.text ?? ''), !!args.clear_first);
       case 'wrave_type_and_submit': {
         const res = await e.typeAndSubmit(tabId, args.selector, String(args.text ?? ''), args.clear_first !== false, args.submit_key || 'Enter');
-        return this.withSnapshot(tabId, res, args, false);
+        return this.withSnapshot(e, tabId, res, args, false);
       }
       case 'wrave_press_key': {
         const n = Math.min(Math.max(1, Number(args.repeat) || 1), 100);
@@ -216,7 +345,7 @@ export class WraveMcpServer {
         return await e.selectOption(tabId, args.selector, args.value);
       case 'wrave_fill_form': {
         const res = await e.fillForm(tabId, args.fields, args.submit);
-        return this.withSnapshot(tabId, res, args, false);
+        return this.withSnapshot(e, tabId, res, args, false);
       }
       case 'wrave_scroll_page':
         return await e.scrollPage(tabId, { deltaX: args.delta_x, deltaY: args.delta_y, selector: args.selector, to: args.to });
@@ -239,6 +368,7 @@ export class WraveMcpServer {
     }
   }
 
+  /** Legacy extension path (old extension, or "Fast mode" turned off): content-script based, limited tool set. */
   private async callBridgeTool(name: string, args: Record<string, any>): Promise<any> {
     if (args.tab_id !== undefined && args.tab_id !== null && args.tab_id !== '') this.lastBridgeTabId = args.tab_id;
     const tabId = args.tab_id ?? this.lastBridgeTabId ?? undefined;
@@ -253,7 +383,7 @@ export class WraveMcpServer {
         return `${compact({ tab_id: res.tabId, status: 'opened' })}\n${formatSnapshot(res)}`;
       }
       case 'wrave_navigate': {
-        if (!args.url) throw new Error('Extension mode supports wrave_navigate with a url only. Launch Brave with --remote-debugging-port=9222 for back/forward.');
+        if (!args.url) throw new Error('Back/forward needs Fast mode: enable it in the Wrave extension options.');
         const res = await this.sendBridgeCommand('page_navigate', { tabId, url: normalizeUrl(args.url) }, 20000);
         return res && res.elements ? formatSnapshot(res) : res;
       }
@@ -299,29 +429,62 @@ export class WraveMcpServer {
       case 'wrave_get_cookies':
         return await this.sendBridgeCommand('page_get_cookies', { tabId });
       default:
-        throw new Error(`Tool "${name}" requires Chrome DevTools Protocol. Launch Brave with --remote-debugging-port=9222 for full tool access.`);
+        throw new Error(`Tool "${name}" needs Fast mode: enable it in the Wrave extension options (or launch Brave with --remote-debugging-port=9222).`);
     }
   }
 
   /** Runs several tool calls sequentially inside one MCP round trip. */
-  private async runBatch(args: Record<string, any>): Promise<any> {
-    const steps = args.steps;
-    if (!Array.isArray(steps) || steps.length === 0) throw new Error('steps must be a non-empty array of {tool, args}.');
-    if (steps.length > 50) throw new Error('A batch can contain at most 50 steps.');
+  private async runBatch(args: Record<string, any>, label = 'batch'): Promise<any> {
+    const template = args.steps;
+    if (!Array.isArray(template) || template.length === 0) throw new Error('steps must be a non-empty array of {tool, args}.');
+    if (template.length > 50) throw new Error('A batch can contain at most 50 steps.');
+    // {{placeholders}} are filled from params for this run; the unfilled template is what save_as stores.
+    const used = extractParams(template);
+    const params = args.params || {};
+    const missing = used.filter((p) => params[p] === undefined);
+    if (missing.length) {
+      throw new Error(`Steps use {{${missing.join('}}, {{')}}} but params does not provide ${missing.length === 1 ? 'it' : 'them'}. Pass params: {${missing.map((m) => `"${m}": ...`).join(', ')}}.`);
+    }
+    const steps: any[] = used.length ? substitute(template, params) : template;
     const lines: string[] = [];
     let failed = false;
     const started = Date.now();
     for (let i = 0; i < steps.length; i++) {
       const step = steps[i] || {};
-      const tool = String(step.tool || step.name || '');
+      const tool = toolName(String(step.tool || step.name || ''));
       const stepArgs = { ...(step.args || step.arguments || {}) };
       if (stepArgs.tab_id === undefined && args.tab_id !== undefined) stepArgs.tab_id = args.tab_id;
+      const t0 = Date.now();
       try {
-        if (tool === 'wrave_batch') throw new Error('Nested batches are not allowed.');
-        const res = await this.handleMcpToolCall(tool, stepArgs);
+        if (['wrave_batch', 'wrave_run_flow', 'wrave_save_flow'].includes(tool)) throw new Error(`${tool} cannot run inside a batch.`);
+        // expect: a wait_for condition that proves the step worked. If it does not show up, retry the step
+        // (e.g. a click that landed before a single-page app finished hydrating).
+        const expect = step.expect && typeof step.expect === 'object' ? step.expect : null;
+        const attempts = expect ? Math.min(Math.max(1, Number(step.retries ?? 2) + 1), 6) : 1;
+        let res: any;
+        let note = '';
+        for (let attempt = 1; attempt <= attempts; attempt++) {
+          res = await this.handleMcpToolCall(tool, stepArgs);
+          if (!expect) break;
+          try {
+            await this.handleMcpToolCall('wrave_wait_for', {
+              timeout_ms: 4000,
+              ...expect,
+              ...(stepArgs.tab_id !== undefined ? { tab_id: stepArgs.tab_id } : {}),
+            });
+            if (attempt > 1) note = ` (succeeded on attempt ${attempt})`;
+            break;
+          } catch (err: any) {
+            if (attempt === attempts) throw new Error(`expected condition not met after ${attempts} attempt(s): ${err.message}`);
+          }
+        }
         const rendered = res && res._isImage ? '(image omitted inside batch; call wrave_take_screenshot directly)' : compact(res);
-        lines.push(`[${i + 1}] ${tool}: ${rendered}`);
+        lines.push(`[${i + 1}] ${tool} (${Date.now() - t0}ms)${note}: ${rendered}`);
       } catch (err: any) {
+        if (step.optional) {
+          lines.push(`[${i + 1}] ${tool}: skipped (optional): ${err.message}`);
+          continue;
+        }
         failed = true;
         lines.push(`[${i + 1}] ${tool}: ERROR ${err.message}`);
         if (args.stop_on_error !== false) {
@@ -338,8 +501,42 @@ export class WraveMcpServer {
         lines.push(`snapshot failed: ${err.message}`);
       }
     }
-    lines.push(`(batch ${failed ? 'finished with errors' : 'ok'} in ${Date.now() - started}ms)`);
-    return { _text: lines.join('\n'), _isError: failed };
+    const ms = Date.now() - started;
+    if (args.save_as) {
+      if (failed) {
+        lines.push(`Not saved as flow "${args.save_as}" because a step failed.`);
+      } else {
+        try {
+          const flow = this.flows.save(args.save_as, template, args.description);
+          lines.push(`Saved as flow "${flow.name}"${flow.params.length ? ` (params: ${flow.params.join(', ')})` : ''}. Re-run with wrave_run_flow.`);
+        } catch (err: any) {
+          lines.push(`Could not save flow: ${err.message}`);
+        }
+      }
+    }
+    lines.push(`(${label} ${failed ? 'finished with errors' : 'ok'} in ${ms}ms)`);
+    return { _text: lines.join('\n'), _isError: failed, _ms: ms };
+  }
+
+  /** Runs a saved flow with {{param}} substitution. */
+  private async runFlow(args: Record<string, any>): Promise<any> {
+    const flow = this.flows.get(args.name);
+    if (!flow) {
+      const names = this.flows.list().map((f) => f.name);
+      throw new Error(`No flow named "${args.name}".${names.length ? ` Saved flows: ${names.join(', ')}` : ' No flows saved yet.'}`);
+    }
+    const params = args.params || {};
+    const missing = flow.params.filter((p) => params[p] === undefined);
+    if (missing.length) throw new Error(`Flow "${flow.name}" needs params: ${missing.join(', ')}`);
+    const res = await this.runBatch({
+      steps: flow.steps,
+      params,
+      tab_id: args.tab_id,
+      snapshot_after: args.snapshot_after,
+      stop_on_error: true,
+    }, `flow "${flow.name}"`);
+    if (!res._isError) this.flows.recordRun(flow.name, res._ms);
+    return res;
   }
 
   async handleRpcMessage(msg: JsonRpcRequest, callerName = 'AI Harness'): Promise<JsonRpcResponse | null> {
@@ -527,7 +724,9 @@ export class WraveMcpServer {
             version: '1.3.0',
             securityMode: this.cdpEngine?.securityMode || 'ask_validation',
             cdpConnected: cdpAvailable,
-            extensionConnected: !!(this.extensionSocket && this.extensionSocket.readyState === WebSocket.OPEN),
+            extensionConnected: this.isExtensionConnected(),
+            extensionFastMode: this.isExtensionConnected() && this.extensionInfo.cdp,
+            extensionVersion: this.isExtensionConnected() ? this.extensionInfo.version : undefined,
             tools: this.getToolsDefinition().map(t => t.name),
           }));
           return;
@@ -605,23 +804,7 @@ export class WraveMcpServer {
         }
 
         if (parsedUrl.pathname === '/extension') {
-          this.wss!.handleUpgrade(req, socket, head, (ws) => {
-            this.extensionSocket = ws;
-            ws.on('message', (data: any) => {
-              try {
-                const parsed = JSON.parse(data.toString());
-                if (parsed.id && this.pendingBridgeRequests.has(parsed.id)) {
-                  const { resolve, reject } = this.pendingBridgeRequests.get(parsed.id)!;
-                  this.pendingBridgeRequests.delete(parsed.id);
-                  if (parsed.error) reject(new Error(parsed.error));
-                  else resolve(parsed.result);
-                }
-              } catch {}
-            });
-            ws.on('close', () => {
-              if (this.extensionSocket === ws) this.extensionSocket = null;
-            });
-          });
+          this.wss!.handleUpgrade(req, socket, head, (ws) => this.attachExtensionSocket(ws));
         } else {
           socket.destroy();
         }
@@ -707,23 +890,7 @@ export class WraveMcpServer {
         }
 
         if (parsedUrl.pathname === '/extension') {
-          this.wss!.handleUpgrade(req, socket, head, (ws) => {
-            this.extensionSocket = ws;
-            ws.on('message', (data: any) => {
-              try {
-                const parsed = JSON.parse(data.toString());
-                if (parsed.id && this.pendingBridgeRequests.has(parsed.id)) {
-                  const { resolve, reject } = this.pendingBridgeRequests.get(parsed.id)!;
-                  this.pendingBridgeRequests.delete(parsed.id);
-                  if (parsed.error) reject(new Error(parsed.error));
-                  else resolve(parsed.result);
-                }
-              } catch {}
-            });
-            ws.on('close', () => {
-              if (this.extensionSocket === ws) this.extensionSocket = null;
-            });
-          });
+          this.wss!.handleUpgrade(req, socket, head, (ws) => this.attachExtensionSocket(ws));
         } else {
           socket.destroy();
         }

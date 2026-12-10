@@ -4,20 +4,26 @@
  * fewest-round-trip workflow (snapshot -> act by @ref -> batch).
  */
 export const SERVER_INSTRUCTIONS = `Wrave drives the user's real Brave browser.
-Fast workflow:
-1. wrave_open_tab or wrave_navigate return a page snapshot: interactive elements are listed as @1, @2, ...
-2. Act on elements by @ref (or a CSS selector, or text:Visible Label). Refs are renumbered on every snapshot, so use refs from the latest one.
-3. tab_id is optional everywhere: it defaults to the tab you last opened or used.
-4. Chain several steps in ONE call with wrave_batch (e.g. fill fields, click, wait_for, get_text). Use wrave_fill_form for forms.
-5. Prefer wrave_get_text / wrave_get_snapshot over screenshots: much faster and cheaper. Use wrave_take_screenshot only for visual questions.
-6. Actions wait for the page to settle automatically, so you rarely need wrave_wait_for. Use it for slow async content (wait_for text "..." ).`;
+Fast workflow (every tool call costs a full model turn, so minimise calls):
+1. For a task done before, call wrave_run_flow (saved flows are listed in its description): one call does the whole task.
+2. Otherwise do the task in as few wrave_batch calls as possible. Steps may use short tool names ("click", "find", "type_text").
+   Mark flaky steps (popups, cookie banners) "optional": true; give clicks that open something an "expect" (e.g. {"selector": "div[role=textbox]"}) so they are retried if the app ignored them. Write the parts that change as {{placeholders}} with their values in params, and add save_as: "<task name>": the task runs now and the next time is a single wrave_run_flow call.
+3. To locate something, use wrave_find with its visible text (e.g. a contact or chat name) instead of reading a whole snapshot. It returns @refs you can click immediately.
+4. wrave_open_tab and wrave_navigate return a page snapshot: interactive elements are listed as @1, @2, ... Target elements by @ref, CSS selector, or text:Visible Label.
+5. tab_id is optional everywhere: it defaults to the tab you last opened or used.
+6. Prefer wrave_find / wrave_get_text / wrave_get_snapshot over screenshots: much faster and cheaper.
+7. Actions wait for the page to settle automatically. Use wrave_wait_for (inside the batch) only for slow async content, e.g. wait_for text "Results".`;
 const TAB = { type: 'string', description: 'Tab ID. Optional: defaults to the last tab you opened or used.' };
 const SELECTOR = { type: 'string', description: 'Target: @ref from the latest snapshot (e.g. "@3"), a CSS selector, or "text:Visible label".' };
 const SNAPSHOT_PROPS = {
     max_elements: { type: 'number', default: 80, description: 'Maximum interactive elements to list.' },
     viewport_only: { type: 'boolean', default: false, description: 'Only list elements currently on screen.' },
+    filter: { type: 'string', description: 'Only list elements whose label contains all these words (case-insensitive).' },
 };
-export function getToolsDefinition() {
+export function getToolsDefinition(flows = []) {
+    const flowList = flows.length
+        ? ' Saved flows: ' + flows.slice(0, 25).map((f) => `"${f.name}"${f.params.length ? ` (${f.params.join(', ')})` : ''}`).join(', ') + (flows.length > 25 ? ', ...' : '') + '.'
+        : ' No flows saved yet.';
     return [
         // --- Tabs & navigation ---
         {
@@ -81,6 +87,21 @@ export function getToolsDefinition() {
                     include_boxes: { type: 'boolean', default: false, description: 'Include [x,y,w,h] boxes (only needed for coordinate clicks).' },
                     dismiss_popups: { type: 'boolean', default: true, description: 'Auto-close obvious cookie/"not now" dialogs first.' },
                 },
+            },
+        },
+        {
+            name: 'wrave_find',
+            description: 'Search the page for elements by visible text, label, placeholder or alt text (all words must match, case-insensitive) and get clickable @refs back, best match first. Much faster than scanning a snapshot. Example: query "project updates" finds a chat row; then click its @ref.',
+            inputSchema: {
+                type: 'object',
+                properties: {
+                    tab_id: TAB,
+                    query: { type: 'string', description: 'Words to look for, e.g. "project updates" or "message".' },
+                    limit: { type: 'number', default: 10, description: 'Maximum matches to return.' },
+                    wait_ms: { type: 'number', default: 0, description: 'First wait up to this long for the text to appear (content still loading).' },
+                    include_boxes: { type: 'boolean', default: false },
+                },
+                required: ['query'],
             },
         },
         {
@@ -290,17 +311,66 @@ export function getToolsDefinition() {
                         items: {
                             type: 'object',
                             properties: {
-                                tool: { type: 'string', description: 'Tool name, e.g. wrave_click' },
+                                tool: { type: 'string', description: 'Tool name, e.g. wrave_click or just click' },
                                 args: { type: 'object', description: 'Arguments for that tool' },
+                                optional: { type: 'boolean', description: 'If this step fails, continue instead of stopping.' },
+                                expect: { type: 'object', description: 'wait_for args ({text} or {selector}) that prove the step worked; if not met within 4s the step is retried. Use on clicks in slow single-page apps.' },
+                                retries: { type: 'number', default: 2, description: 'Retries when expect is not met.' },
                             },
                             required: ['tool'],
                         },
                     },
                     stop_on_error: { type: 'boolean', default: true },
                     snapshot_after: { type: 'boolean', default: false, description: 'Append a snapshot of the final page state.' },
+                    params: { type: 'object', description: 'Values for {{placeholders}} used in step args, e.g. {"message": "hi"}. Filled in for this run; save_as keeps the placeholders.' },
+                    save_as: { type: 'string', description: 'If every step succeeds, save the steps as a reusable flow with this name. Put {{name}} placeholders in step args for values that change between runs.' },
+                    description: { type: 'string', description: 'What the saved flow does (shown when listing flows).' },
                 },
                 required: ['steps'],
             },
+        },
+        // --- Saved flows ---
+        {
+            name: 'wrave_run_flow',
+            description: 'Run a saved flow (a recorded batch) in one call, filling its {{placeholders}} from params.' + flowList,
+            inputSchema: {
+                type: 'object',
+                properties: {
+                    name: { type: 'string', description: 'Flow name' },
+                    params: { type: 'object', description: 'Values for the flow placeholders, e.g. {"message": "hi"}' },
+                    tab_id: TAB,
+                    snapshot_after: { type: 'boolean', default: false },
+                },
+                required: ['name'],
+            },
+        },
+        {
+            name: 'wrave_save_flow',
+            description: 'Save batch steps as a named reusable flow. Use {{placeholders}} for values that change, e.g. {"tool":"type_and_submit","args":{"selector":"text:Message","text":"{{message}}"}}.',
+            inputSchema: {
+                type: 'object',
+                properties: {
+                    name: { type: 'string' },
+                    description: { type: 'string' },
+                    steps: { type: 'array', items: { type: 'object' }, description: 'Same format as wrave_batch steps.' },
+                },
+                required: ['name', 'steps'],
+            },
+        },
+        {
+            name: 'wrave_list_flows',
+            description: 'List saved flows with their params and last run time.',
+            inputSchema: { type: 'object', properties: {} },
+        },
+        {
+            name: 'wrave_get_flow',
+            description: 'Show the steps of a saved flow (to inspect or adapt it).',
+            inputSchema: { type: 'object', properties: { name: { type: 'string' } }, required: ['name'] },
+        },
+        {
+            name: 'wrave_delete_flow',
+            description: 'Delete a saved flow.',
+            inputSchema: { type: 'object', properties: { name: { type: 'string' } }, required: ['name'] },
         },
         // --- Scripting & diagnostics ---
         {
@@ -345,10 +415,38 @@ export function formatSnapshot(s, includeBoxes = false) {
     }
     if (s.error)
         lines.push(`Snapshot error: ${s.error}`);
+    if (s.filter)
+        lines.push(`Filter: "${s.filter}"`);
     const els = Array.isArray(s.elements) ? s.elements : [];
     if (els.length === 0)
-        lines.push('(no interactive elements found)');
-    for (const el of els) {
+        lines.push(s.filter ? '(no elements match the filter; try wrave_find)' : '(no interactive elements found)');
+    for (const el of els)
+        lines.push(formatElement(el, includeBoxes));
+    if (s.truncated) {
+        lines.push(`(${els.length} of ${s.total} elements shown; use filter, wrave_find, max_elements, or viewport_only after scrolling)`);
+    }
+    return lines.join('\n');
+}
+/** Renders wrave_find results. */
+export function formatFind(r, includeBoxes = false) {
+    if (!r || typeof r !== 'object')
+        return 'No result.';
+    const matches = Array.isArray(r.matches) ? r.matches : [];
+    const lines = [`Find "${r.query}" on ${r.title || r.url}: ${matches.length ? `${r.total} match${r.total === 1 ? '' : 'es'}` : 'no matches'}`];
+    for (const m of matches) {
+        let line = formatElement(m, includeBoxes);
+        if (m.matched)
+            line += ` matched=${JSON.stringify(trunc(m.matched, 80))}`;
+        lines.push(line);
+    }
+    if (r.total > matches.length)
+        lines.push(`(${r.total - matches.length} more; refine the query or raise limit)`);
+    if (!matches.length)
+        lines.push('Tip: the text may still be loading (pass wait_ms), be inside an iframe, or be worded differently.');
+    return lines.join('\n');
+}
+function formatElement(el, includeBoxes) {
+    {
         const tag = el.tag || '';
         let kind = el.role || (tag === 'a' ? 'link' : tag);
         if (tag === 'input' && !el.role)
@@ -381,11 +479,7 @@ export function formatSnapshot(s, includeBoxes = false) {
             parts.push('(offscreen)');
         if (includeBoxes && Array.isArray(el.box))
             parts.push(`[${el.box.join(',')}]`);
-        lines.push(parts.join(' '));
+        return parts.join(' ');
     }
-    if (s.truncated) {
-        lines.push(`(${els.length} of ${s.total} elements shown; raise max_elements, use viewport_only after scrolling, or read content with wrave_get_text)`);
-    }
-    return lines.join('\n');
 }
 //# sourceMappingURL=tool-definitions.js.map

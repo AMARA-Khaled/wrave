@@ -1,9 +1,9 @@
 /**
  * Wrave High-Speed CDP Automation Engine
- * Connects directly to Chromium / Brave remote debugging protocol (CDP).
+ * Speaks Chrome DevTools Protocol through a pluggable transport: either Brave's
+ * --remote-debugging-port, or the Wrave extension's chrome.debugger tunnel.
  */
 
-import WebSocket from 'ws';
 import {
   CdpOptions,
   SecurityMode,
@@ -11,7 +11,8 @@ import {
   TabState,
   ScreenshotResult,
 } from './types.js';
-import { RESOLVE_FN, SNAPSHOT_FN, SETTLE_FN, TEXT_FN } from './page-scripts.js';
+import { RESOLVE_FN, SNAPSHOT_FN, SETTLE_FN, TEXT_FN, FIND_FN } from './page-scripts.js';
+import { CdpChannel, CdpTransport, HttpCdpTransport } from './transport.js';
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
@@ -19,9 +20,7 @@ type LoadPhase = 'loading' | 'interactive' | 'complete';
 
 interface CdpSession {
   tabId: string;
-  ws: WebSocket;
-  messageId: number;
-  callbacks: Map<number, { resolve: (val: any) => void; reject: (err: any) => void; timer: NodeJS.Timeout }>;
+  channel: CdpChannel;
   consoleLogs: Array<{ type: string; args: any[]; timestamp: number }>;
   mainFrameId: string | null;
   phase: LoadPhase;
@@ -36,6 +35,7 @@ export interface SnapshotOptions {
   maxElements?: number;
   viewportOnly?: boolean;
   dismissDialogs?: boolean;
+  filter?: string;
 }
 
 export interface IdleOptions {
@@ -80,17 +80,19 @@ export class WraveCdpEngine {
   public cdpHost: string;
   public cdpPort: number;
   public securityMode: SecurityMode;
-  public alwaysAllowedDomains: Set<string>;
+  /** Block password-field interaction even in full_access mode (extension "password gate" setting). */
+  public gatePasswords = false;
+  /** Tab used when a tool call omits tab_id: the last tab opened or explicitly targeted. */
+  public defaultTabId: string | null = null;
+  public readonly transport: CdpTransport;
   private sessions: Map<string, CdpSession>;
   private pendingSessions: Map<string, Promise<CdpSession>>;
-  private _cdpAvailableCache: boolean = false;
-  private _cdpCacheTime: number = 0;
 
-  constructor(options: CdpOptions = {}) {
+  constructor(options: CdpOptions = {}, transport?: CdpTransport) {
     this.cdpHost = options.host || '127.0.0.1';
     this.cdpPort = options.port || 9222;
     this.securityMode = options.securityMode || 'ask_validation';
-    this.alwaysAllowedDomains = new Set<string>();
+    this.transport = transport || new HttpCdpTransport(this.cdpHost, this.cdpPort);
     this.sessions = new Map<string, CdpSession>();
     this.pendingSessions = new Map<string, Promise<CdpSession>>();
   }
@@ -99,53 +101,23 @@ export class WraveCdpEngine {
     return `http://${this.cdpHost}:${this.cdpPort}`;
   }
 
-  /**
-   * Positive results are cached for 10s, negative ones for only 1s so a freshly
-   * launched browser is picked up almost immediately.
-   */
+  /** Whether this engine's transport can currently reach the browser. */
   async isCdpAvailable(): Promise<boolean> {
-    const now = Date.now();
-    const ttl = this._cdpAvailableCache ? 10000 : 1000;
-    if (this._cdpCacheTime && now - this._cdpCacheTime < ttl) {
-      return this._cdpAvailableCache;
-    }
-    try {
-      const res = await fetch(`${this.cdpBaseUrl}/json/version`, {
-        signal: AbortSignal.timeout(1000),
-      });
-      this._cdpAvailableCache = res.ok;
-    } catch {
-      this._cdpAvailableCache = false;
-    }
-    this._cdpCacheTime = Date.now();
-    return this._cdpAvailableCache;
+    return this.transport.isAvailable();
   }
 
   invalidateAvailability(): void {
-    this._cdpCacheTime = 0;
-  }
-
-  async getVersionInfo(): Promise<any> {
-    const res = await fetch(`${this.cdpBaseUrl}/json/version`);
-    return await res.json();
+    this.transport.invalidate();
   }
 
   // --- TAB MANAGEMENT (CRUD) ---
 
   async listTabs(): Promise<TabInfo[]> {
-    const res = await fetch(`${this.cdpBaseUrl}/json/list`);
-    const targets = (await res.json()) as any[];
-    return targets
-      .filter((t) => t.type === 'page' && !/^(chrome|brave)-extension:|^devtools:/.test(t.url))
-      .map((t) => ({ id: t.id, title: t.title, url: t.url }));
+    return this.transport.listTargets();
   }
 
   async openTab(url = 'about:blank', activate = true, wait = true): Promise<{ id: string; url: string; title: string; status: string }> {
-    const res = await fetch(`${this.cdpBaseUrl}/json/new?${encodeURIComponent(normalizeUrl(url))}`, { method: 'PUT' });
-    const tab = (await res.json()) as any;
-    if (activate && tab.id) {
-      await this.focusTab(tab.id);
-    }
+    const tab = await this.transport.createTarget(normalizeUrl(url), activate);
     if (wait && tab.id && url !== 'about:blank') {
       await this.waitForReadyState(tab.id, 15000, true);
       await this.settle(tab.id, 200, 1500);
@@ -156,18 +128,16 @@ export class WraveCdpEngine {
   async closeTab(tabId: string): Promise<any> {
     try {
       this.dropSession(tabId);
-      const res = await fetch(`${this.cdpBaseUrl}/json/close/${tabId}`);
-      const text = await res.text();
-      return { id: tabId, status: 'closed', response: text };
+      await this.transport.closeTarget(tabId);
+      return { id: tabId, status: 'closed' };
     } catch (err: any) {
       return { id: tabId, status: 'error', error: err.message };
     }
   }
 
   async focusTab(tabId: string): Promise<any> {
-    const res = await fetch(`${this.cdpBaseUrl}/json/activate/${tabId}`);
-    const text = await res.text();
-    return { id: tabId, status: 'focused', response: text };
+    await this.transport.activateTarget(tabId);
+    return { id: tabId, status: 'focused' };
   }
 
   async reloadTab(tabId: string, ignoreCache = false): Promise<any> {
@@ -180,7 +150,7 @@ export class WraveCdpEngine {
 
   async ensureSession(tabId: string): Promise<CdpSession> {
     const existing = this.sessions.get(tabId);
-    if (existing && existing.ws.readyState === WebSocket.OPEN) return existing;
+    if (existing && existing.channel.isOpen()) return existing;
 
     // De-duplicate concurrent attach attempts for the same tab.
     const pending = this.pendingSessions.get(tabId);
@@ -192,68 +162,31 @@ export class WraveCdpEngine {
   }
 
   private async createSession(tabId: string): Promise<CdpSession> {
-    const tabs = (await fetch(`${this.cdpBaseUrl}/json/list`).then((r) => r.json())) as any[];
-    const target = tabs.find((t) => t.id === tabId);
-    if (!target || !target.webSocketDebuggerUrl) {
-      throw new Error(`Tab ${tabId} not found or has no debugger websocket (another DevTools client may be attached). Call wrave_list_tabs for valid IDs.`);
-    }
-
-    const ws = new WebSocket(target.webSocketDebuggerUrl, { perMessageDeflate: false });
+    const channel = await this.transport.connect(tabId);
     const session: CdpSession = {
       tabId,
-      ws,
-      messageId: 1,
-      callbacks: new Map(),
+      channel,
       consoleLogs: [],
       mainFrameId: null,
       phase: 'complete',
       axEnabled: false,
       inflight: new Map(),
     };
-
-    await new Promise<void>((resolve, reject) => {
-      ws.once('open', () => resolve());
-      ws.once('error', reject);
-    });
-
-    ws.on('message', (dataStr: any) => {
-      let data: any;
-      try { data = JSON.parse(dataStr.toString()); } catch { return; }
-      if (data.id !== undefined) {
-        const cb = session.callbacks.get(data.id);
-        if (!cb) return;
-        session.callbacks.delete(data.id);
-        clearTimeout(cb.timer);
-        if (data.error) cb.reject(new Error(data.error.message));
-        else cb.resolve(data.result);
-        return;
-      }
-      this.handleEvent(session, data.method, data.params || {});
-    });
-
-    const teardown = () => {
-      for (const cb of session.callbacks.values()) {
-        clearTimeout(cb.timer);
-        cb.reject(new Error(`Connection to tab ${tabId} closed (tab closed or browser exited).`));
-      }
-      session.callbacks.clear();
+    channel.onEvent = (method, params) => this.handleEvent(session, method, params);
+    channel.onClose = () => {
       if (this.sessions.get(tabId) === session) this.sessions.delete(tabId);
     };
-    ws.on('close', teardown);
-    ws.on('error', teardown);
-
     this.sessions.set(tabId, session);
 
-    // Enable domains in parallel (one round trip instead of four sequential ones).
-    const setup: Promise<any>[] = [
-      this.rawSend(session, 'Page.enable'),
-      this.rawSend(session, 'Runtime.enable'),
-      this.rawSend(session, 'Network.enable').catch(() => {}),
-      this.rawSend(session, 'Page.getFrameTree').then((tree) => {
+    // Enable domains in parallel (one round trip instead of several sequential ones).
+    await Promise.all([
+      channel.call('Page.enable'),
+      channel.call('Runtime.enable'),
+      channel.call('Network.enable').catch(() => {}),
+      channel.call('Page.getFrameTree').then((tree) => {
         session.mainFrameId = tree?.frameTree?.frame?.id || null;
       }),
-    ];
-    await Promise.all(setup);
+    ]);
 
     return session;
   }
@@ -299,21 +232,7 @@ export class WraveCdpEngine {
   }
 
   private rawSend(session: CdpSession, method: string, params: Record<string, any> = {}, timeoutMs = 20000): Promise<any> {
-    const id = session.messageId++;
-    return new Promise((resolve, reject) => {
-      const timer = setTimeout(() => {
-        session.callbacks.delete(id);
-        reject(new Error(`CDP command ${method} timed out after ${timeoutMs}ms (page may be frozen by a dialog or heavy script).`));
-      }, timeoutMs);
-      session.callbacks.set(id, { resolve, reject, timer });
-      try {
-        session.ws.send(JSON.stringify({ id, method, params }));
-      } catch (err) {
-        clearTimeout(timer);
-        session.callbacks.delete(id);
-        reject(err);
-      }
-    });
+    return session.channel.call(method, params, timeoutMs);
   }
 
   async sendCdpCommand(tabId: string, method: string, params: Record<string, any> = {}, timeoutMs = 20000): Promise<any> {
@@ -323,14 +242,14 @@ export class WraveCdpEngine {
 
   hasLiveSession(tabId: string): boolean {
     const s = this.sessions.get(tabId);
-    return !!s && s.ws.readyState === WebSocket.OPEN;
+    return !!s && s.channel.isOpen();
   }
 
   private dropSession(tabId: string): void {
     const s = this.sessions.get(tabId);
     if (s) {
-      try { s.ws.close(); } catch {}
       this.sessions.delete(tabId);
+      try { s.channel.close(); } catch {}
     }
   }
 
@@ -471,6 +390,9 @@ export class WraveCdpEngine {
   // --- SECURITY ENFORCEMENT ---
 
   async validateAction(tabId: string, actionType: string, details: Record<string, any> = {}): Promise<boolean> {
+    if (this.gatePasswords && details.isPassword) {
+      throw new Error('Blocked: password fields are protected by the Wrave extension "Password & Sensitive Form Gate" setting.');
+    }
     if (this.securityMode === 'full_access') return true;
 
     if (this.securityMode === 'restricted') {
@@ -719,8 +641,15 @@ export class WraveCdpEngine {
       maxElements: opts.maxElements || 80,
       viewportOnly: !!opts.viewportOnly,
       dismissDialogs: opts.dismissDialogs !== false,
+      filter: opts.filter || '',
     };
     return await this.evaluate(tabId, `(${SNAPSHOT_FN})(${JSON.stringify(options)})`);
+  }
+
+  /** Finds elements by visible text / label anywhere on the page and gives them @refs (without invalidating snapshot refs). */
+  async find(tabId: string, query: string, limit = 10): Promise<any> {
+    if (!query || !String(query).trim()) throw new Error('query is required');
+    return await this.evaluate(tabId, `(${FIND_FN})(${JSON.stringify(String(query))}, ${Math.min(Math.max(1, Number(limit) || 10), 50)})`);
   }
 
   async getText(tabId: string, selector?: string, maxChars = 8000): Promise<any> {
