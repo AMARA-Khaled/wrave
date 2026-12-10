@@ -20,9 +20,9 @@ Wrave provides full programmatic control of your active Brave browser session th
 
 ---
 
-## Since v1.3.0 (unreleased)
+## New in v1.4.0
 
-The source tree adds six MCP tools: `wrave_find` and five tools for saving, inspecting, listing, running and deleting flows. It also adds filtered snapshots, optional batch steps, retry conditions and extension-based Fast mode. To try these changes with matching engine and extension versions, run `npm install` and `npm run build` from this checkout. Load `src/wrave-extension` as an unpacked extension in Brave and configure your MCP client to launch `node` with the absolute path to `dist/wrave-engine/cli.js` and the argument `--stdio`.
+Wrave 1.4.0 adds six MCP tools, bringing the total to 34: `wrave_find` and five tools for saving, inspecting, listing, running and deleting flows. It also adds filtered snapshots, optional batch steps, retry conditions and extension-based Fast mode. To run the matching engine and extension from source, run `npm install` and `npm run build` from this checkout. Load `src/wrave-extension` as an unpacked extension in Brave and configure your MCP client to launch `node` with the absolute path to `dist/wrave-engine/cli.js` and the argument `--stdio`.
 
 ## Installation in Brave Browser
 

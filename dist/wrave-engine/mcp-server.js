@@ -562,7 +562,7 @@ export class WraveMcpServer {
                     },
                     serverInfo: {
                         name: 'wrave-mcp-server',
-                        version: '1.3.0',
+                        version: '1.4.0',
                     },
                     instructions: SERVER_INSTRUCTIONS,
                 },
@@ -715,7 +715,7 @@ export class WraveMcpServer {
                     res.end(JSON.stringify({
                         status: 'running',
                         name: 'wrave-mcp-server',
-                        version: '1.3.0',
+                        version: '1.4.0',
                         securityMode: this.cdpEngine?.securityMode || 'ask_validation',
                         cdpConnected: cdpAvailable,
                         extensionConnected: this.isExtensionConnected(),
